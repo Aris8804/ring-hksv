@@ -27,7 +27,7 @@ export class Camera extends BaseDataAccessory<RingCamera> {
     this.device = device
     this.accessory = accessory
     this.config = config
-    this.cameraSource = new CameraSource(this.device)
+    this.cameraSource = new CameraSource(this.device, config)
 
     if (!hap.CameraController) {
       const error =
@@ -53,12 +53,14 @@ export class Camera extends BaseDataAccessory<RingCamera> {
       getValue: () => false,
     })
 
-    if (!config.hideCameraMotionSensor) {
+    if (!config.hideCameraMotionSensor || config.enableHksv) {
       this.registerObservableCharacteristic({
         characteristicType: Characteristic.MotionDetected,
         serviceType: Service.MotionSensor,
         onValue: device.onMotionDetected.pipe(
           switchMap((motion) => {
+            this.cameraSource.notifyMotionDetected(motion)
+
             if (!motion) {
               return Promise.resolve(false)
             }
@@ -67,6 +69,10 @@ export class Camera extends BaseDataAccessory<RingCamera> {
           }),
         ),
       })
+
+      if (config.enableHksv && config.hideCameraMotionSensor) {
+        this.getService(Service.MotionSensor).setHiddenService(true)
+      }
     }
 
     if (device.isDoorbot) {
@@ -76,6 +82,7 @@ export class Camera extends BaseDataAccessory<RingCamera> {
         onValue: device.onDoorbellPressed.pipe(
           throttleTime(15000),
           switchMap(() => {
+            this.cameraSource.notifyDoorbellPressed()
             return this.loadSnapshotForEvent(
               'Doorbell Pressed',
               Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS,

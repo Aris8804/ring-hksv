@@ -23,6 +23,11 @@ export interface RingPlatformConfig extends RingApiOptions {
   onlyDeviceTypes?: string[]
   showPanicButtons?: boolean
   disableLogs?: boolean
+  enableHksv?: boolean
+  hksvPrebufferLength?: number
+  hksvFragmentLength?: number
+  hksvMotionTimeoutSeconds?: number
+  hksvIncludeAudio?: boolean
 }
 
 export function updateHomebridgeConfig(

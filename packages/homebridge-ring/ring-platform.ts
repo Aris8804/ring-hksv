@@ -181,6 +181,10 @@ export class RingPlatform implements DynamicPlatformPlugin {
 
     config.cameraStatusPollingSeconds = config.cameraStatusPollingSeconds ?? 20
     config.locationModePollingSeconds = config.locationModePollingSeconds ?? 20
+    config.hksvPrebufferLength = config.hksvPrebufferLength ?? 4000
+    config.hksvFragmentLength = config.hksvFragmentLength ?? 4000
+    config.hksvMotionTimeoutSeconds = config.hksvMotionTimeoutSeconds ?? 12
+    config.hksvIncludeAudio = config.hksvIncludeAudio ?? true
 
     this.api.on('didFinishLaunching', () => {
       this.log.debug('didFinishLaunching')

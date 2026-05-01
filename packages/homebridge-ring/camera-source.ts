@@ -1,5 +1,6 @@
 import type { RingCamera } from 'ring-client-api'
 import { hap } from './hap.ts'
+import type { RingPlatformConfig } from './config.ts'
 import type { SrtpOptions } from '@homebridge/camera-utils'
 import {
   generateSrtpOptions,
@@ -7,9 +8,12 @@ import {
   RtpSplitter,
 } from '@homebridge/camera-utils'
 import type {
+  CameraRecordingConfiguration,
+  CameraRecordingDelegate,
   CameraStreamingDelegate,
   PrepareStreamCallback,
   PrepareStreamRequest,
+  RecordingPacket,
   SnapshotRequest,
   SnapshotRequestCallback,
   StartStreamRequest,
@@ -17,16 +21,24 @@ import type {
   StreamRequestCallback,
 } from 'homebridge'
 import {
+  AudioBitrate,
+  AudioRecordingCodecType,
+  AudioRecordingSamplerate,
   AudioStreamingCodecType,
   AudioStreamingSamplerate,
+  EventTriggerOption,
   H264Level,
   H264Profile,
+  HDSProtocolSpecificErrorReason,
+  MediaContainerType,
   SRTPCryptoSuites,
 } from 'homebridge'
 import { logDebug, logError, logInfo } from 'ring-client-api/util'
 import { debounceTime, delay, take } from 'rxjs/operators'
 import { interval, merge, of, Subject } from 'rxjs'
 import { readFile } from 'fs'
+import { createServer } from 'node:net'
+import type { Socket } from 'node:net'
 import { promisify } from 'util'
 import { getFfmpegPath } from 'ring-client-api/ffmpeg'
 import {
@@ -58,6 +70,59 @@ function getSessionConfig(srtpOptions: SrtpOptions) {
       remoteMasterSalt: srtpOptions.srtpSalt,
     },
     profile: 1,
+  }
+}
+
+const defaultHksvPrebufferLength = 4000
+const defaultHksvFragmentLength = 4000
+const defaultHksvMotionTimeoutSeconds = 12
+
+type HksvRecordingSession = {
+  stream: StreamingSession
+  socket: Socket
+  stop: () => void
+}
+
+function getAudioSampleRate(sampleRate: AudioRecordingSamplerate) {
+  switch (sampleRate) {
+    case AudioRecordingSamplerate.KHZ_8:
+      return '8'
+    case AudioRecordingSamplerate.KHZ_16:
+      return '16'
+    case AudioRecordingSamplerate.KHZ_24:
+      return '24'
+    case AudioRecordingSamplerate.KHZ_32:
+      return '32'
+    case AudioRecordingSamplerate.KHZ_44_1:
+      return '44.1'
+    case AudioRecordingSamplerate.KHZ_48:
+      return '48'
+    default:
+      return '16'
+  }
+}
+
+function getH264Profile(profile: H264Profile) {
+  switch (profile) {
+    case H264Profile.HIGH:
+      return 'high'
+    case H264Profile.MAIN:
+      return 'main'
+    case H264Profile.BASELINE:
+    default:
+      return 'baseline'
+  }
+}
+
+function getH264Level(level: H264Level) {
+  switch (level) {
+    case H264Level.LEVEL4_0:
+      return '4.0'
+    case H264Level.LEVEL3_2:
+      return '3.2'
+    case H264Level.LEVEL3_1:
+    default:
+      return '3.1'
   }
 }
 
@@ -324,32 +389,74 @@ class StreamingSessionWrapper {
   }
 }
 
-export class CameraSource implements CameraStreamingDelegate {
+export class CameraSource
+  implements CameraStreamingDelegate, CameraRecordingDelegate
+{
   public controller
   private sessions: { [sessionKey: string]: StreamingSessionWrapper } = {}
   private cachedSnapshot?: Buffer
   private ringCamera
+  private config
 
-  constructor(ringCamera: RingCamera) {
+  private recordingConfiguration?: CameraRecordingConfiguration
+  private recordingActive = false
+  private eventActiveUntil = 0
+  private recordingStreamClosed = new Set<number>()
+  private activeRecordingSession?: HksvRecordingSession
+
+  constructor(ringCamera: RingCamera, config: RingPlatformConfig) {
     this.ringCamera = ringCamera
+    this.config = config
+
+    const enableHksv = Boolean(config.enableHksv),
+      cameraResolutions: [number, number, number][] = [
+        [1920, 1024, 30],
+        [1280, 720, 30],
+        [1024, 768, 30],
+        [640, 480, 30],
+        [640, 360, 30],
+        [480, 360, 30],
+        [480, 270, 30],
+        [320, 240, 30],
+        [320, 240, 15],
+        [320, 180, 30],
+      ],
+      recordingOptions = {
+        prebufferLength:
+          config.hksvPrebufferLength ?? defaultHksvPrebufferLength,
+        overrideEventTriggerOptions: [
+          EventTriggerOption.MOTION,
+          EventTriggerOption.DOORBELL,
+        ],
+        mediaContainerConfiguration: {
+          type: MediaContainerType.FRAGMENTED_MP4,
+          fragmentLength: config.hksvFragmentLength ?? defaultHksvFragmentLength,
+        },
+        video: {
+          type: 0,
+          parameters: {
+            profiles: [H264Profile.BASELINE],
+            levels: [H264Level.LEVEL3_1],
+          },
+          resolutions: cameraResolutions,
+        },
+        audio: {
+          codecs: {
+            type: AudioRecordingCodecType.AAC_LC,
+            audioChannels: 1,
+            bitrateMode: AudioBitrate.VARIABLE,
+            samplerate: AudioRecordingSamplerate.KHZ_16,
+          },
+        },
+      }
+
     this.controller = new hap.CameraController({
       cameraStreamCount: 10,
       delegate: this,
       streamingOptions: {
         supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
         video: {
-          resolutions: [
-            [1920, 1024, 30],
-            [1280, 720, 30],
-            [1024, 768, 30],
-            [640, 480, 30],
-            [640, 360, 30],
-            [480, 360, 30],
-            [480, 270, 30],
-            [320, 240, 30],
-            [320, 240, 15], // Apple Watch requires this configuration
-            [320, 180, 30],
-          ],
+          resolutions: cameraResolutions,
           codec: {
             profiles: [H264Profile.BASELINE],
             levels: [H264Level.LEVEL3_1],
@@ -373,7 +480,317 @@ export class CameraSource implements CameraStreamingDelegate {
           ],
         },
       },
+      ...(enableHksv
+        ? {
+            recording: {
+              options: recordingOptions,
+              delegate: this,
+            },
+            sensors: {
+              motion: true,
+            },
+          }
+        : {}),
     })
+  }
+
+  notifyMotionDetected(motionDetected: boolean) {
+    if (motionDetected) {
+      this.markRecordingEvent()
+    }
+  }
+
+  notifyDoorbellPressed() {
+    this.markRecordingEvent()
+  }
+
+  private markRecordingEvent() {
+    const motionTimeoutMs =
+      (this.config.hksvMotionTimeoutSeconds ?? defaultHksvMotionTimeoutSeconds) *
+      1000
+
+    this.eventActiveUntil = Math.max(this.eventActiveUntil, Date.now() + motionTimeoutMs)
+  }
+
+  private get isRecordingStreamOpen() {
+    return this.recordingActive && Boolean(this.recordingConfiguration)
+  }
+
+  updateRecordingActive(active: boolean): void {
+    this.recordingActive = active
+    logInfo(`HKSV recording ${active ? 'enabled' : 'disabled'} for ${this.ringCamera.name}`)
+
+    if (!active) {
+      this.stopActiveRecordingSession()
+    }
+  }
+
+  updateRecordingConfiguration(
+    configuration: CameraRecordingConfiguration | undefined,
+  ): void {
+    this.recordingConfiguration = configuration
+
+    if (configuration) {
+      logInfo(`HKSV configuration updated for ${this.ringCamera.name}`)
+    } else {
+      logInfo(`HKSV configuration cleared for ${this.ringCamera.name}`)
+      this.stopActiveRecordingSession()
+    }
+  }
+
+  private async startHksvRecordingSession(
+    configuration: CameraRecordingConfiguration,
+  ): Promise<HksvRecordingSession> {
+    this.stopActiveRecordingSession()
+
+    const server = createServer(),
+      connectionPromise = new Promise<Socket>((resolve, reject) => {
+        server.once('connection', resolve)
+        server.once('error', reject)
+      })
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => resolve())
+    })
+
+    const address = server.address()
+
+    if (!address || typeof address === 'string') {
+      server.close()
+      throw new Error('Failed to allocate HKSV recording port')
+    }
+
+    const stream = await this.ringCamera.startLiveCall(),
+      profile = getH264Profile(configuration.videoCodec.parameters.profile),
+      level = getH264Level(configuration.videoCodec.parameters.level),
+      sampleRate = getAudioSampleRate(configuration.audioCodec.samplerate),
+      includeAudio =
+        this.config.hksvIncludeAudio !== false &&
+        Boolean(
+          this.controller.recordingManagement?.recordingManagementService
+            .getCharacteristic(hap.Characteristic.RecordingAudioActive)
+            .value,
+        ),
+      output = [
+        '-f',
+        'mp4',
+        '-fflags',
+        '+genpts',
+        '-reset_timestamps',
+        '1',
+        '-movflags',
+        'frag_keyframe+empty_moov+default_base_moof',
+        `tcp://127.0.0.1:${address.port}`,
+      ]
+
+    await stream.startTranscoding({
+      audio: includeAudio
+        ? [
+            '-acodec',
+            'aac',
+            '-ar',
+            `${sampleRate}k`,
+            '-b:a',
+            `${configuration.audioCodec.bitrate}k`,
+            '-ac',
+            `${configuration.audioCodec.audioChannels ?? 1}`,
+          ]
+        : ['-an'],
+      video: [
+        '-sn',
+        '-dn',
+        '-codec:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        '-profile:v',
+        profile,
+        '-level:v',
+        level,
+        '-vf',
+        `scale=${configuration.videoCodec.resolution[0]}:${configuration.videoCodec.resolution[1]}`,
+        '-b:v',
+        `${configuration.videoCodec.parameters.bitRate}k`,
+        '-r',
+        configuration.videoCodec.resolution[2].toString(),
+        '-force_key_frames',
+        `expr:eq(t,n_forced*${configuration.videoCodec.parameters.iFrameInterval / 1000})`,
+      ],
+      output,
+    })
+
+    const socket = await connectionPromise,
+      stop = () => {
+        socket.destroy()
+        server.close()
+        stream.stop()
+      }
+
+    stream.onCallEnded.pipe(take(1)).subscribe(() => {
+      socket.destroy()
+      server.close()
+    })
+
+    return {
+      stream,
+      socket,
+      stop,
+    }
+  }
+
+  private async *parseMp4Boxes(socket: Socket): AsyncGenerator<{
+    type: string
+    data: Buffer
+  }> {
+    let bufferedData = Buffer.alloc(0)
+
+    for await (const chunk of socket) {
+      bufferedData = Buffer.concat([bufferedData, chunk as Buffer])
+
+      while (bufferedData.length >= 8) {
+        const boxLength = bufferedData.readUInt32BE(0)
+        let totalLength = boxLength
+        let headerLength = 8
+
+        if (boxLength === 1) {
+          if (bufferedData.length < 16) {
+            break
+          }
+          totalLength = Number(bufferedData.readBigUInt64BE(8))
+          headerLength = 16
+        }
+
+        if (!totalLength || bufferedData.length < totalLength) {
+          break
+        }
+
+        const box = bufferedData.subarray(0, totalLength),
+          type = box.toString('utf8', 4, 8)
+
+        if (headerLength > 8 && type.length === 0) {
+          // keep parser resilient to unusual packets
+          bufferedData = bufferedData.subarray(totalLength)
+          continue
+        }
+
+        yield {
+          type,
+          data: box,
+        }
+
+        bufferedData = bufferedData.subarray(totalLength)
+      }
+    }
+  }
+
+  private shouldEndRecordingStream(streamId: number) {
+    return (
+      this.recordingStreamClosed.has(streamId) ||
+      !this.isRecordingStreamOpen ||
+      Date.now() > this.eventActiveUntil
+    )
+  }
+
+  async *handleRecordingStreamRequest(
+    streamId: number,
+  ): AsyncGenerator<RecordingPacket> {
+    if (!this.recordingConfiguration || !this.recordingActive) {
+      throw new Error(
+        `HKSV recording is not ready for ${this.ringCamera.name}. Ensure recording is active and configured in the Home app.`,
+      )
+    }
+
+    this.recordingStreamClosed.delete(streamId)
+    this.markRecordingEvent()
+
+    const hksvSession = await this.startHksvRecordingSession(
+      this.recordingConfiguration,
+    )
+
+    this.activeRecordingSession = hksvSession
+
+    const pending: Buffer[] = []
+    let hasMoof = false
+
+    try {
+      for await (const box of this.parseMp4Boxes(hksvSession.socket)) {
+        if (this.recordingStreamClosed.has(streamId)) {
+          break
+        }
+
+        if (box.type === 'ftyp' || box.type === 'moov') {
+          pending.push(box.data)
+
+          if (box.type === 'moov') {
+            yield {
+              data: Buffer.concat(pending),
+              isLast: false,
+            }
+            pending.length = 0
+          }
+
+          continue
+        }
+
+        if (box.type === 'moof') {
+          pending.length = 0
+          pending.push(box.data)
+          hasMoof = true
+          continue
+        }
+
+        if (box.type !== 'mdat' || !hasMoof) {
+          continue
+        }
+
+        pending.push(box.data)
+        hasMoof = false
+
+        const isLast = this.shouldEndRecordingStream(streamId)
+
+        yield {
+          data: Buffer.concat(pending),
+          isLast,
+        }
+
+        pending.length = 0
+
+        if (isLast) {
+          break
+        }
+      }
+    } finally {
+      this.stopActiveRecordingSession()
+      this.recordingStreamClosed.delete(streamId)
+    }
+  }
+
+  closeRecordingStream(
+    streamId: number,
+    reason: HDSProtocolSpecificErrorReason | undefined,
+  ): void {
+    if (reason !== undefined && reason !== HDSProtocolSpecificErrorReason.NORMAL) {
+      logInfo(
+        `HKSV recording stream closed for ${this.ringCamera.name} with reason ${reason}`,
+      )
+    }
+
+    this.recordingStreamClosed.add(streamId)
+    this.stopActiveRecordingSession()
+  }
+
+  acknowledgeStream(streamId: number): void {
+    this.recordingStreamClosed.delete(streamId)
+  }
+
+  private stopActiveRecordingSession() {
+    if (!this.activeRecordingSession) {
+      return
+    }
+
+    this.activeRecordingSession.stop()
+    this.activeRecordingSession = undefined
   }
 
   private previousLoadSnapshotPromise?: Promise<any>
@@ -396,7 +813,6 @@ export class CameraSource implements CameraStreamingDelegate {
     }
   }
 
-  fn = 1
   private async loadAndCacheSnapshot(imageUuid?: string) {
     const start = Date.now()
     logDebug(

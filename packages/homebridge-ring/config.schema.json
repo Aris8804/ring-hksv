@@ -43,6 +43,37 @@
         "title": "Hide Camera Siren Switch",
         "type": "boolean"
       },
+      "enableHksv": {
+        "title": "Enable HomeKit Secure Video",
+        "type": "boolean",
+        "description": "Enables HomeKit Secure Video recording support for Ring cameras and doorbells. Requires an Apple Home Hub and iCloud+ plan that supports HKSV."
+      },
+      "hksvPrebufferLength": {
+        "title": "HKSV Prebuffer Length (ms)",
+        "type": "integer",
+        "minimum": 4000,
+        "maximum": 8000,
+        "description": "Length of the rolling prebuffer used before an HKSV trigger event."
+      },
+      "hksvFragmentLength": {
+        "title": "HKSV Fragment Length (ms)",
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 8000,
+        "description": "Length of each fragmented MP4 recording segment sent to HomeKit Secure Video."
+      },
+      "hksvMotionTimeoutSeconds": {
+        "title": "HKSV Post-Event Duration (seconds)",
+        "type": "integer",
+        "minimum": 3,
+        "maximum": 60,
+        "description": "How long to continue recording after the most recent motion or doorbell event."
+      },
+      "hksvIncludeAudio": {
+        "title": "Include Audio in HKSV Recordings",
+        "type": "boolean",
+        "description": "If disabled, HKSV recordings will be video-only regardless of Home app recording audio settings."
+      },
       "hideInHomeDoorbellSwitch": {
         "title": "Hide In-Home Doorbell Switch",
         "type": "boolean"
@@ -158,6 +189,11 @@
         "hideCameraLight",
         "hideCameraMotionSensor",
         "hideCameraSirenSwitch",
+        "enableHksv",
+        "hksvPrebufferLength",
+        "hksvFragmentLength",
+        "hksvMotionTimeoutSeconds",
+        "hksvIncludeAudio",
         "hideInHomeDoorbellSwitch",
         "hideAlarmSirenSwitch",
         "showPanicButtons",
